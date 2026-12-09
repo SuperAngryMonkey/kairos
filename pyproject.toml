@@ -36,4 +36,4 @@ only-include = ["server.py"]
 sources = ["."]
 
 [tool.hatch.build.targets.sdist]
-include = ["server.py", "README.md", "LICENSE", "SECURITY.md", "CHANGELOG.md", "pyproject.toml"]
+include = ["server.py", "README.md", "LICENSE", "SECURITY.md", "docs/CHANGELOG.md", "pyproject.toml"]
