@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a non-JSON Graph error (e.g. a 503 HTML outage page) no longer reaches
+  the user as raw HTML. Every Graph failure is now one line: status code, a
+  short reason ("Planner service unavailable", "Too many requests — Planner is
+  throttling; retry after Ns"), and the `request-id` / `Ref A` from the
+  response when present. Response bodies that are not Graph JSON errors are
+  never echoed.
+
 ## 0.1.1 — 2026-09-27
 
 - Fix: plans owned by a Microsoft 365 group were invisible. `/me/planner/plans`

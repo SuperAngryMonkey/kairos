@@ -30,6 +30,7 @@ Setup (one time, in Entra ID):
      (terminal) or call kairos_login() / kairos_login_finish() (from the MCP).
 """
 import functools
+import http
 import json
 import os
 import re
@@ -198,18 +199,74 @@ def _graph(method: str, path: str, token: str, **kw) -> tuple[dict, int, dict]:
     try:
         body = resp.json() if resp.content else {}
     except ValueError:
-        body = {"raw": resp.text[:2000]}
+        body = None
+    if not isinstance(body, dict):
+        # Non-JSON (an HTML outage page, a proxy splash). Kept only so _err can
+        # scrape a Ref A id from it; it is never shown to the user.
+        body = {"raw": resp.text[:20_000]}
     return body, resp.status_code, dict(resp.headers)
 
 
-def _err(what: str, code: int, body: dict) -> str:
+_REASONS = {
+    400: "Bad request",
+    404: "Not found",
+    409: "Conflict",
+    412: "Precondition failed (task changed since it was read)",
+    429: "Too many requests — Planner is throttling",
+    500: "Planner service error",
+    502: "Planner service unavailable (bad gateway)",
+    503: "Planner service unavailable",
+    504: "Planner service timed out",
+}
+_REF_A_RE = re.compile(r"Ref(?:erence)?\s*A:\s*([0-9A-Za-z]+)", re.I)
+_HTML_RE = re.compile(r"<\s*(?:!doctype|html|head|body|title|div|p|br)\b", re.I)
+
+
+def _oneline(text: str, limit: int = 200) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _trace_ids(body: dict, headers: dict | None) -> str:
+    """' (request-id X, Ref A Y)' from whatever the response carried, else ''."""
+    h = {k.lower(): v for k, v in (headers or {}).items()}
+    err = body.get("error") if isinstance(body.get("error"), dict) else {}
+    inner = err.get("innerError") if isinstance(err.get("innerError"), dict) else {}
+    rid = (h.get("request-id") or h.get("client-request-id")
+           or inner.get("request-id") or inner.get("client-request-id"))
+    raw = body.get("raw")
+    m = _REF_A_RE.search(h.get("x-msedge-ref") or "") or (
+        _REF_A_RE.search(raw) if isinstance(raw, str) else None)
+    parts = []
+    if rid:
+        parts.append(f"request-id {_oneline(str(rid), 64)}")
+    if m:
+        parts.append(f"Ref A {m.group(1)[:64]}")
+    return f" ({', '.join(parts)})" if parts else ""
+
+
+def _err(what: str, code: int, body: dict, headers: dict | None = None) -> str:
+    """One line: what failed, status, a short reason, and any request-id / Ref A.
+    Never echoes a response body that is not a Graph JSON error."""
+    ids = _trace_ids(body, headers)
     if code == 401:
-        return f"{what} failed 401 (unauthorized) — {REAUTH_HINT}"
+        return f"{what} failed 401 (unauthorized) — {REAUTH_HINT}{ids}"
     if code == 403:
         return (f"{what} failed 403 (forbidden) — the Entra app needs the delegated "
-                f"Tasks.ReadWrite permission, and you may need to sign in again after adding it")
+                f"Tasks.ReadWrite permission, and you may need to sign in again after adding it{ids}")
     msg = body.get("error", {}).get("message") if isinstance(body.get("error"), dict) else None
-    return f"{what} failed {code}: {msg or json.dumps(body)[:300]}"
+    if not isinstance(msg, str) or not msg.strip() or _HTML_RE.search(msg):
+        msg = _REASONS.get(code)
+        if msg is None:
+            try:
+                msg = http.HTTPStatus(code).phrase
+            except ValueError:
+                msg = "request failed"
+        if code == 429:
+            wait = {k.lower(): v for k, v in (headers or {}).items()}.get("retry-after")
+            if wait and str(wait).isdigit():
+                msg += f"; retry after {wait}s"
+    return f"{what} failed {code}: {_oneline(msg)}{ids}"
 
 
 def _paged(path: str, token: str) -> tuple[list, str | None]:
@@ -217,9 +274,9 @@ def _paged(path: str, token: str) -> tuple[list, str | None]:
     items: list = []
     url = path
     while url:
-        body, code, _ = _graph("GET", url, token)
+        body, code, hdrs = _graph("GET", url, token)
         if code != 200:
-            return items, _err(f"GET {path}", code, body)
+            return items, _err(f"GET {path}", code, body, hdrs)
         items.extend(body.get("value", []))
         url = body.get("@odata.nextLink")
     return items, None
@@ -352,20 +409,20 @@ def _set_notes(token: str, task_id: str, notes: str) -> str | None:
     freshly created task by a moment, so 404 is retried."""
     etag = None
     for attempt in range(5):
-        d, code, _ = _graph("GET", f"/planner/tasks/{task_id}/details", token)
+        d, code, hdrs = _graph("GET", f"/planner/tasks/{task_id}/details", token)
         if code == 200:
             etag = d.get("@odata.etag")
             break
         if code != 404:
-            return _err("read task details", code, d)
+            return _err("read task details", code, d, hdrs)
         time.sleep(1.0 + attempt)
     if not etag:
         return "task details not available yet — notes not written (retry with update later)"
-    out, code, _ = _graph("PATCH", f"/planner/tasks/{task_id}/details", token,
+    out, code, hdrs = _graph("PATCH", f"/planner/tasks/{task_id}/details", token,
                           headers={"If-Match": etag},
                           json={"description": notes, "previewType": "description"})
     if code not in (200, 204):
-        return _err("write task notes", code, out)
+        return _err("write task notes", code, out, hdrs)
     return None
 
 
@@ -528,9 +585,9 @@ def create_planner_task(
     payload = {"planId": p["plan_id"], "bucketId": b["bucket_id"], "title": title, "orderHint": " !"}
     if due_on:
         payload["dueDateTime"] = _due_iso(due_on)
-    out, code, _ = _graph("POST", "/planner/tasks", token, json=payload)
+    out, code, hdrs = _graph("POST", "/planner/tasks", token, json=payload)
     if code not in (200, 201):
-        return _err("create task", code, out)
+        return _err("create task", code, out, hdrs)
     task_id = out.get("id")
     _audit("create_task", f"id={task_id} plan={p['plan_name']!r} bucket={b['bucket_name']!r} title={title!r}")
 
@@ -587,10 +644,10 @@ def create_planner_bucket(bucket_name: str, plan: str = "") -> str:
                 "bucket_name": b["bucket_name"],
                 "plan": p["plan_name"],
             }, indent=2)
-    out, code, _ = _graph("POST", "/planner/buckets", token,
+    out, code, hdrs = _graph("POST", "/planner/buckets", token,
                           json={"name": bucket_name, "planId": p["plan_id"], "orderHint": " !"})
     if code not in (200, 201):
-        return _err("create bucket", code, out)
+        return _err("create bucket", code, out, hdrs)
     _invalidate_plans()
     _audit("create_bucket", f"id={out.get('id')} plan={p['plan_name']!r} name={bucket_name!r}")
     return json.dumps({
@@ -717,11 +774,11 @@ def complete_planner_task(task_id: str = "", title: str = "", plan: str = "",
         task_id = matches[0]["task_id"]
         title = matches[0]["title"]
 
-    cur, code, _ = _graph("GET", f"/planner/tasks/{task_id}?$select=id,title,percentComplete,planId", token)
+    cur, code, hdrs = _graph("GET", f"/planner/tasks/{task_id}?$select=id,title,percentComplete,planId", token)
     if code == 404:
         return f"no task with id {task_id!r}"
     if code != 200:
-        return _err("read task", code, cur)
+        return _err("read task", code, cur, hdrs)
     etag = cur.get("@odata.etag")
     title = cur.get("title", title)
     target = 0 if reopen else 100
@@ -730,10 +787,10 @@ def complete_planner_task(task_id: str = "", title: str = "", plan: str = "",
             "status": "already " + ("open" if reopen else "complete") + " — nothing changed",
             "task_id": task_id, "title": title, "completed": not reopen,
         }, indent=2)
-    out, code, _ = _graph("PATCH", f"/planner/tasks/{task_id}", token,
+    out, code, hdrs = _graph("PATCH", f"/planner/tasks/{task_id}", token,
                           headers={"If-Match": etag}, json={"percentComplete": target})
     if code not in (200, 204):
-        return _err("reopen task" if reopen else "complete task", code, out)
+        return _err("reopen task" if reopen else "complete task", code, out, hdrs)
     _audit("reopen" if reopen else "complete", f"id={task_id} title={title!r}")
     return json.dumps({
         "status": "reopened" if reopen else "completed",

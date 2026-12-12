@@ -222,3 +222,95 @@ def test_graph_retry_429(monkeypatch):
     monkeypatch.setattr(server.time, "sleep", lambda s: None)
     _, code, _ = server._graph("GET", "/x", "tok")
     assert code == 200 and len(calls) == 3
+
+
+# ------------------------------------------------- non-JSON / throttled errors
+
+class FakeResp:
+    def __init__(self, code, body=b"", headers=None):
+        self.status_code = code
+        self.content = body if isinstance(body, bytes) else body.encode()
+        self.text = self.content.decode()
+        self.headers = headers or {}
+
+    def json(self):
+        return json.loads(self.text)
+
+
+AFD_503 = (
+    "<!DOCTYPE html><html><head><title>Service Unavailable</title></head><body>"
+    "<h1>Service Unavailable</h1>\n<p>The service is unavailable.</p>"
+    "<p>Reference A: 7F3C9A1B2D4E4F60A1B2C3D4E5F60718 Ref B: BN1EDGE0101 "
+    "Ref C: 2026-12-12T01:02:03Z</p></body></html>"
+)
+
+
+@pytest.fixture
+def raw_http(monkeypatch):
+    """Route the real _graph through a scripted requests.request."""
+    state = {"resp": None, "calls": 0}
+
+    def fake_request(method, url, **kw):
+        state["calls"] += 1
+        return state["resp"]
+
+    monkeypatch.setattr(server.requests, "request", fake_request)
+    monkeypatch.setattr(server.time, "sleep", lambda s: None)
+    monkeypatch.setattr(server, "_token", lambda: ("tok", None))
+    monkeypatch.setattr(server, "DEFAULT_PLAN", "")
+    server._invalidate_plans()
+    return state
+
+
+def test_503_html_is_one_line_with_ref_a(raw_http):
+    raw_http["resp"] = FakeResp(503, AFD_503, {"Content-Type": "text/html"})
+    out = server.list_planner_plans()
+    assert "\n" not in out and "<" not in out and ">" not in out
+    assert "503" in out and "Planner service unavailable" in out
+    assert "Ref A 7F3C9A1B2D4E4F60A1B2C3D4E5F60718" in out
+    assert raw_http["calls"] == server.MAX_RETRIES   # retried, then gave up
+
+
+def test_503_html_with_headers_prefers_request_id(raw_http):
+    raw_http["resp"] = FakeResp(503, AFD_503, {
+        "request-id": "11111111-2222-3333-4444-555555555555",
+        "X-MSEdge-Ref": "Ref A: ABCDEF0123 Ref B: X Ref C: Y",
+    })
+    out = server.list_planner_plans()
+    assert "request-id 11111111-2222-3333-4444-555555555555" in out
+    assert "Ref A ABCDEF0123" in out and "<" not in out
+
+
+def test_503_html_on_write_path():
+    out = server._err("create task", 503, {"raw": AFD_503}, {})
+    assert out.startswith("create task failed 503: Planner service unavailable")
+    assert "<" not in out and "\n" not in out
+
+
+def test_429_exhausted_reports_throttle_and_retry_after(raw_http):
+    raw_http["resp"] = FakeResp(429, "<html>Too Many Requests</html>",
+                                {"Retry-After": "17", "request-id": "rid-429"})
+    out = server.list_planner_plans()
+    assert out == ("GET /me/planner/plans?$select=id,title failed 429: "
+                   "Too many requests — Planner is throttling; retry after 17s "
+                   "(request-id rid-429)")
+    assert raw_http["calls"] == server.MAX_RETRIES
+
+
+def test_json_error_message_and_inner_request_id_kept():
+    body = {"error": {"code": "x", "message": "Title is\ntoo long",
+                      "innerError": {"request-id": "inner-1"}}}
+    assert server._err("create task", 400, body, {}) == \
+        "create task failed 400: Title is too long (request-id inner-1)"
+
+
+def test_empty_or_unknown_body_never_dumped():
+    assert server._err("read task", 404, {}, {}) == "read task failed 404: Not found"
+    out = server._err("read task", 418, {"raw": "<html>teapot</html>"}, {})
+    assert "<" not in out and out.startswith("read task failed 418:")
+
+
+def test_html_inside_json_message_is_replaced():
+    body = {"error": {"message": "<html><body>Bad gateway</body></html>"}}
+    out = server._err("x", 502, body, {})
+    assert "<" not in out and "bad gateway" in out.lower()
